@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { callbackKey, readCallback } from '../worker/src/jobs.ts';
-import { report, verify } from './verify.mjs';
+import { clone, collect, report, verify } from './verify.mjs';
 
 const pramanHome = process.env.PRAMAN_HOME;
 assert.ok(pramanHome, 'Set PRAMAN_HOME. This test never skips itself.');
@@ -70,4 +70,17 @@ describe('report', () => {
     const d = await door(() => [401, '']);
     try { await assert.rejects(report({ url: d.url, key: 'k'.repeat(40), job, result: 1 }), /401/); assert.equal(d.got.length, 1); } finally { await d.close(); }
   });
+});
+
+test('a job collects its details with the sign-in token, meant for this Worker only', async () => {
+  const seen = [];
+  const s = createServer(async (q, r) => { let raw = ''; for await (const c of q) raw += c; seen.push([q.url, q.headers.authorization, raw]); r.end(q.url.startsWith('/id') ? '{"value":"signed"}' : '{"job":1}'); });
+  await new Promise((ok) => s.listen(0, '127.0.0.1', ok)); const url = `http://127.0.0.1:${s.address().port}`;
+  try {
+    assert.deepEqual(await collect({ url, jobId: 'j', idTokenUrl: `${url}/id?x=1`, idTokenKey: 'gh' }), { job: 1 });
+    assert.equal(seen[0][0], `/id?x=1&audience=${encodeURIComponent(url)}`); assert.deepEqual(seen[1], ['/jobs/claim', 'Bearer signed', '{"job":"j"}']);
+  } finally { await new Promise((ok) => { s.close(ok); s.closeAllConnections(); }); }
+});
+test('only our own Bitbucket workspace can be cloned', () => {
+  for (const u of ['https://evil.example/x', 'https://bitbucket.org/other/x', 'https://bitbucket.org/idurga/../x', '--upload-pack=x', 'https://bitbucket.org/idurga/x?y']) assert.throws(() => clone(u, 'a'.repeat(40), '/nonexistent/x'), /not allowed/);
 });

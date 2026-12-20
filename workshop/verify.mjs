@@ -1,4 +1,4 @@
-// The verify job. It runs in its own pipeline, from a clean clone, after the builder has gone.
+// The verify job. It runs in its own workflow run, from a clean clone, after the builder has gone.
 // It decides nothing itself: Praman gives the verdict, and anything unexpected is "not proven".
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -111,10 +111,30 @@ export async function report({ url, key, job, result }) {
   throw new Error(`The result could not be delivered (${last}).`);
 }
 
+/** Trades GitHub's sign-in token for this job's details. Nothing secret is ever an input or an environment variable. */
+export async function collect({ url, jobId, idTokenUrl, idTokenKey }) {
+  const ask = new URL(idTokenUrl); ask.searchParams.set('audience', url);
+  const id = await fetch(ask, { headers: { authorization: `Bearer ${idTokenKey}` } });
+  if (!id.ok) throw new Error(`GitHub gave no sign-in token (${id.status}).`);
+  const r = await fetch(`${url}/jobs/claim`, { method: 'POST', body: JSON.stringify({ job: jobId }), headers: { 'content-type': 'application/json', authorization: `Bearer ${(await id.json()).value}` } });
+  if (!r.ok) throw new Error(`The job could not be collected (${r.status}).`);
+  return r.json();
+}
+/** A fresh copy of the public repo at one commit. Only this project's Bitbucket workspace is allowed. */
+export function clone(repoUrl, commit, into) {
+  if (!/^https:\/\/bitbucket\.org\/idurga\/[a-z0-9-]+$/.test(repoUrl) || !HASH.test(commit)) throw new Error('The repository address is not allowed.');
+  git(process.cwd(), 'clone', '--quiet', '--no-checkout', repoUrl, into);
+  git(into, 'checkout', '--quiet', '--detach', commit);
+  return into;
+}
+
 if (import.meta.main) {
   const need = (n) => { const v = process.env[n]; delete process.env[n]; if (!v) throw new Error(`${n} is missing.`); return v; };
-  const url = need('DURGA_URL'), key = need('DURGA_KEY'), job = JSON.parse(need('DURGA_JOB')), spec = JSON.parse(need('DURGA_SPEC'));
-  const result = await verify({ repo: process.cwd(), spec, pramanHome: need('PRAMAN_HOME') });
-  console.log(`Verdict: ${result.verdict}. ${result.reason}`);
+  const url = need('DURGA_URL'), pramanHome = need('PRAMAN_HOME');
+  const { job, key, spec } = await collect({ url, jobId: need('DURGA_JOB'), idTokenUrl: need('ACTIONS_ID_TOKEN_REQUEST_URL'), idTokenKey: need('ACTIONS_ID_TOKEN_REQUEST_TOKEN') });
+  const repo = clone(spec.repoUrl, spec.commit, join(mkdtempSync(join(tmpdir(), 'durga-clone-')), 'repo'));
+  const result = await verify({ repo, spec, pramanHome });
+  // This log is public: the verdict only, never page text or customer words.
+  console.log(`Verdict: ${result.verdict}`);
   console.log(`Delivered: ${await report({ url, key, job, result })}`);
 }

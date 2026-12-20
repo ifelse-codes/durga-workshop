@@ -1,4 +1,4 @@
-// Short-lived credentials for one pipeline job, all derived from one Worker secret.
+// Short-lived credentials for one workshop job, all derived from one Worker secret.
 // The build job and the verify job get different keys, so the builder cannot sign a proof.
 import { fromB64url, hmac, hmacOk, toB64url, utf8 } from './bytes.ts';
 

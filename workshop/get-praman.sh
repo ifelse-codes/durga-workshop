@@ -8,4 +8,5 @@ git fetch -q --depth 1 origin "$pin" && git checkout -q FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$pin"
 npm ci --no-audit --no-fund
 npm run build
-npx playwright install --with-deps --only-shell chromium
+# Praman records the exact browser it uses and needs the full one, not only the headless shell.
+npx playwright install --with-deps chromium
