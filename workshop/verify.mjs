@@ -1,0 +1,120 @@
+// The verify job. It runs in its own pipeline, from a clean clone, after the builder has gone.
+// It decides nothing itself: Praman gives the verdict, and anything unexpected is "not proven".
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { extname, join, normalize, sep } from 'node:path';
+import { signCallback } from '../worker/src/jobs.ts';
+
+const HASH = /^[0-9a-f]{40}$/;
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
+export const PRAMAN_PIN = '81732f25006af7377011c0875567f3965fd055fe';
+class NotProven extends Error {}
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 20_000_000, stdio: ['ignore', 'pipe', 'pipe'] });
+
+/** Unpacks shop/ exactly as it is in one commit. The working copy is never used. */
+function unpack(repo, commit, into) {
+  mkdirSync(into, { recursive: true });
+  const tar = execFileSync('git', ['archive', '--format=tar', commit, 'shop'], { cwd: repo, maxBuffer: 50_000_000 });
+  execFileSync('tar', ['-x', '-C', into], { input: tar });
+  return join(into, 'shop');
+}
+function serve(root) {
+  const server = createServer((req, res) => {
+    const path = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname));
+    const file = join(root, path.endsWith(sep) ? join(path, 'index.html') : path);
+    if (req.method !== 'GET' || !file.startsWith(root + sep) || !existsSync(file) || !statSync(file).isFile()) {
+      // Browsers ask for an icon on their own. That must not look like a page fault.
+      res.writeHead(path === '/favicon.ico' ? 204 : 404); return res.end();
+    }
+    res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+    createReadStream(file).pipe(res);
+  });
+  return new Promise((ok, no) => server.once('error', no).listen(0, '127.0.0.1', () => ok({ url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((d) => { server.close(d); server.closeAllConnections(); }) })));
+}
+/** Praman gets a clean environment: no job key, no token. */
+function praman(home, scenario, out, timeoutMs) {
+  const env = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'PLAYWRIGHT_BROWSERS_PATH'].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
+  return new Promise((ok, no) => {
+    const child = spawn(process.execPath, [join(home, 'dist/cli.js'), 'scenario-verify', scenario, '-o', out, '--summary'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let log = ''; const add = (d) => { log = (log + d).slice(-20_000); };
+    child.stdout.on('data', add); child.stderr.on('data', add);
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    child.once('error', (e) => { clearTimeout(timer); no(e); });
+    child.once('close', (code) => { clearTimeout(timer); ok({ code, log }); });
+  });
+}
+
+const WORDS = { passed: 'passed', failed: 'failed', insufficient_evidence: 'not_proven' };
+const EXITS = { 0: 'passed', 1: 'failed', 2: 'not_proven' };
+
+export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000 }) {
+  const started = Date.now(), work = mkdtempSync(join(tmpdir(), 'durga-verify-')), open = [];
+  const base = { commit: spec.commit, beforeCommit: spec.beforeCommit, pramanVersion: PRAMAN_PIN };
+  try {
+    if (![spec.commit, spec.beforeCommit].every((h) => HASH.test(h))) throw new NotProven('The commits are not valid.');
+    if (git(repo, 'rev-parse', 'HEAD').trim() !== spec.commit) throw new NotProven('This clone is not at the commit being proved.');
+    if (git(pramanHome, 'rev-parse', 'HEAD').trim() !== PRAMAN_PIN) throw new NotProven('Praman is not the pinned version.');
+    if (!/^proof\/[A-Za-z0-9-]+\/scenario\.json$/.test(spec.scenarioPath)) throw new NotProven('The test path is not valid.');
+    const text = git(repo, 'show', `${spec.commit}:${spec.scenarioPath}`);
+    if (createHash('sha256').update(text).digest('hex') !== spec.testsSha) throw new NotProven('The tests are not the ones Quality wrote.');
+    const { title, change, steps, checks, requirements, regressionCheck } = JSON.parse(text);
+
+    const before = await serve(unpack(repo, spec.beforeCommit, join(work, 'before'))); open.push(before);
+    const after = await serve(unpack(repo, spec.commit, join(work, 'after'))); open.push(after);
+    // Everything that decides how strict the run is comes from here, never from the repository.
+    const scenario = { mode: 'repair', baselineKind: 'historical', repeats: 2, beforeUrl: before.url, afterUrl: after.url,
+      title, change, steps, checks, requirements, regressionCheck, target: { executable: 'git', args: ['rev-parse', 'HEAD'], cwd: repo } };
+    const file = join(work, 'scenario.json'), out = join(work, 'out');
+    writeFileSync(file, JSON.stringify(scenario));
+    const { code, log } = await praman(pramanHome, file, out, timeoutMs);
+    if (!existsSync(join(out, 'proof.json'))) throw new NotProven(`Praman stopped before a verdict (exit ${code}). ${log.split('\n').find((l) => /error/i.test(l))?.slice(0, 200) ?? ''}`.trim());
+    const proof = JSON.parse(readFileSync(join(out, 'proof.json'), 'utf8'));
+    const verdict = WORDS[proof.verdict];
+    if (!verdict || EXITS[code] !== verdict) throw new NotProven('Praman gave two different answers.');
+
+    const runs = [...(proof.after ?? [])];
+    const results = checks.map((c) => {
+      const seen = runs.map((r) => r.checks?.find((x) => x.id === c.id));
+      const all = seen.map((s) => WORDS[s?.verdict] ?? 'not_proven');
+      return { id: c.id, requirementIds: requirements.filter((r) => r.checks.includes(c.id)).map((r) => r.id),
+        verdict: all.includes('failed') ? 'failed' : all.length && all.every((v) => v === 'passed') ? 'passed' : 'not_proven',
+        evidence: String(seen.find((s) => s && s.verdict !== 'passed')?.evidence ?? seen[0]?.evidence ?? '').slice(0, 300) };
+    });
+    return { ...base, verdict, reason: String(proof.reason ?? '').slice(0, 500), checks: results,
+      failedBefore: proof.before?.checks?.find((c) => c.id === regressionCheck)?.verdict === 'failed', seconds: Math.round((Date.now() - started) / 1000) };
+  } catch (e) {
+    if (!(e instanceof NotProven)) console.error(e);
+    return { ...base, verdict: 'not_proven', reason: e instanceof NotProven ? e.message : 'The check could not run.', checks: [], failedBefore: false, seconds: Math.round((Date.now() - started) / 1000) };
+  } finally {
+    await Promise.all(open.map((s) => s.close()));
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+export async function report({ url, key, job, result }) {
+  const body = JSON.stringify({ job, result });
+  const signature = await signCallback(key, body);
+  let last = '';
+  for (let i = 0; i < 4; i++) {
+    if (i) await new Promise((d) => setTimeout(d, 1000 * 2 ** i));
+    try {
+      const r = await fetch(`${url}/jobs/result`, { method: 'POST', body, headers: { 'content-type': 'application/json', 'x-durga-signature': signature } });
+      if (r.ok) return (await r.json()).state;
+      last = `status ${r.status}`;
+      if (r.status < 500 && r.status !== 429) break;
+    } catch (e) { last = e.message; }
+  }
+  throw new Error(`The result could not be delivered (${last}).`);
+}
+
+if (import.meta.main) {
+  const need = (n) => { const v = process.env[n]; delete process.env[n]; if (!v) throw new Error(`${n} is missing.`); return v; };
+  const url = need('DURGA_URL'), key = need('DURGA_KEY'), job = JSON.parse(need('DURGA_JOB')), spec = JSON.parse(need('DURGA_SPEC'));
+  const result = await verify({ repo: process.cwd(), spec, pramanHome: need('PRAMAN_HOME') });
+  console.log(`Verdict: ${result.verdict}. ${result.reason}`);
+  console.log(`Delivered: ${await report({ url, key, job, result })}`);
+}

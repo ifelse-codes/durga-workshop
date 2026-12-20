@@ -1,0 +1,21 @@
+# Proves the verify job itself: real Praman, real git, good and bad cases.
+name: self-test
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+permissions: { contents: read }
+jobs:
+  self-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 24 }
+      # No cache on purpose: a build job could otherwise leave something behind for a verify job.
+      - name: Get Praman at the pinned commit
+        run: bash workshop/get-praman.sh "$RUNNER_TEMP/praman"
+      - name: Verify job, good and bad cases
+        run: node --test workshop/verify.test.mjs
+        env: { PRAMAN_HOME: "${{ runner.temp }}/praman" }

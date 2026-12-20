@@ -1,0 +1,46 @@
+// Short-lived credentials for one pipeline job, all derived from one Worker secret.
+// The build job and the verify job get different keys, so the builder cannot sign a proof.
+import { fromB64url, hmac, hmacOk, toB64url, utf8 } from './bytes.ts';
+
+export type JobKind = 'build' | 'verify';
+export interface Job { installationId: string; runId: string; attempt: number; kind: JobKind; expiresAt: number; nonce: string }
+
+const isJob = (j: any): j is Job =>
+  j && typeof j.installationId === 'string' && j.installationId !== '' && typeof j.runId === 'string' && j.runId !== '' &&
+  Number.isInteger(j.attempt) && (j.kind === 'build' || j.kind === 'verify') &&
+  Number.isFinite(j.expiresAt) && typeof j.nonce === 'string' && j.nonce !== '';
+
+/** Token an agent uses to call the AI gateway. Only the build job gets one. */
+export async function mintToken(master: string, job: Job): Promise<string> {
+  const body = toB64url(utf8(JSON.stringify(job)));
+  return `${body}.${await hmac(master, `token.v1.${body}`)}`;
+}
+export async function readToken(master: string, token: string, now: number): Promise<Job | null> {
+  const [body, sig, extra] = token.split('.');
+  if (!body || !sig || extra !== undefined) return null;
+  if (!(await hmacOk(master, `token.v1.${body}`, sig))) return null;
+  const raw = fromB64url(body);
+  if (!raw) return null;
+  const job = JSON.parse(new TextDecoder().decode(raw));
+  return isJob(job) && job.expiresAt > now ? job : null;
+}
+
+const jobLine = (j: Job) => JSON.stringify([j.installationId, j.runId, j.attempt, j.kind, j.expiresAt, j.nonce]);
+
+/** Key a job uses to sign its one result message. */
+export const callbackKey = (master: string, job: Job) => hmac(master, `callback-key.v1.${jobLine(job)}`);
+export const signCallback = (jobKey: string, rawBody: string) => hmac(jobKey, `callback.v1.${rawBody}`);
+
+export interface CallbackBody { job: Job; result: unknown }
+
+/**
+ * Checks signature, shape and expiry. The caller must still check that this exact job is the one the run is
+ * waiting for, and use up its nonce, inside the run's Durable Object.
+ */
+export async function readCallback(master: string, rawBody: string, signature: string, now: number): Promise<CallbackBody | null> {
+  let body: any;
+  try { body = JSON.parse(rawBody); } catch { return null; }
+  if (!isJob(body?.job) || body.job.expiresAt <= now) return null;
+  const ok = await hmacOk(await callbackKey(master, body.job), `callback.v1.${rawBody}`, signature);
+  return ok ? { job: body.job, result: body.result } : null;
+}
