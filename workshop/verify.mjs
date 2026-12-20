@@ -16,13 +16,13 @@ class NotProven extends Error {}
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 20_000_000, stdio: ['ignore', 'pipe', 'pipe'] });
 
 /** Unpacks shop/ exactly as it is in one commit. The working copy is never used. */
-function unpack(repo, commit, into) {
+export function unpack(repo, commit, into) {
   mkdirSync(into, { recursive: true });
   const tar = execFileSync('git', ['archive', '--format=tar', commit, 'shop'], { cwd: repo, maxBuffer: 50_000_000 });
   execFileSync('tar', ['-x', '-C', into], { input: tar });
   return join(into, 'shop');
 }
-function serve(root) {
+export function serve(root) {
   const server = createServer((req, res) => {
     const path = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname));
     const file = join(root, path.endsWith(sep) ? join(path, 'index.html') : path);
@@ -87,7 +87,8 @@ export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000 }) {
     return { ...base, verdict, reason: String(proof.reason ?? '').slice(0, 500), checks: results,
       failedBefore: proof.before?.checks?.find((c) => c.id === regressionCheck)?.verdict === 'failed', seconds: Math.round((Date.now() - started) / 1000) };
   } catch (e) {
-    if (!(e instanceof NotProven)) console.error(e);
+    // Logs are public, and an error message can quote a file. Only its kind is printed.
+    if (!(e instanceof NotProven)) console.error('The check could not run:', e?.code ?? e?.name ?? 'unknown');
     return { ...base, verdict: 'not_proven', reason: e instanceof NotProven ? e.message : 'The check could not run.', checks: [], failedBefore: false, seconds: Math.round((Date.now() - started) / 1000) };
   } finally {
     await Promise.all(open.map((s) => s.close()));
@@ -132,6 +133,7 @@ if (import.meta.main) {
   const need = (n) => { const v = process.env[n]; delete process.env[n]; if (!v) throw new Error(`${n} is missing.`); return v; };
   const url = need('DURGA_URL'), pramanHome = need('PRAMAN_HOME');
   const { job, key, spec } = await collect({ url, jobId: need('DURGA_JOB'), idTokenUrl: need('ACTIONS_ID_TOKEN_REQUEST_URL'), idTokenKey: need('ACTIONS_ID_TOKEN_REQUEST_TOKEN') });
+  console.log(`::add-mask::${key}`);
   const repo = clone(spec.repoUrl, spec.commit, join(mkdtempSync(join(tmpdir(), 'durga-clone-')), 'repo'));
   const result = await verify({ repo, spec, pramanHome });
   // This log is public: the verdict only, never page text or customer words.

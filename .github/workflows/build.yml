@@ -1,0 +1,23 @@
+# Writes one small change. Started by Durga with nothing but a job ID; the job collects its details with GitHub's sign-in token.
+# Inputs and logs here are public, so no key, customer text or page text may appear in them.
+name: build
+run-name: "Build ${{ inputs.job }}"
+on:
+  workflow_dispatch:
+    inputs:
+      job: { description: Job ID, required: true, type: string }
+permissions: { contents: read, id-token: write }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 24 }
+      - name: Write the change
+        run: node workshop/build.mjs
+        env:
+          DURGA_URL: ${{ vars.DURGA_URL }}
+          DURGA_JOB: ${{ inputs.job }}
