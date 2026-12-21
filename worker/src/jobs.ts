@@ -1,11 +1,12 @@
 // Short-lived credentials for one workshop job, all derived from one Worker secret.
 // The build job and the verify job get different keys, so the builder cannot sign a proof.
 import { fromB64url, hmac, hmacOk, toB64url, utf8 } from './bytes.ts';
+import { isFilmWhich, type FilmWhich } from './films.ts';
 
 export type JobKind = 'build' | 'verify';
 export interface Job { installationId: string; runId: string; attempt: number; kind: JobKind; expiresAt: number; nonce: string }
 
-const isJob = (j: any): j is Job =>
+export const isJob = (j: any): j is Job =>
   j && typeof j.installationId === 'string' && j.installationId !== '' && typeof j.runId === 'string' && j.runId !== '' &&
   Number.isInteger(j.attempt) && (j.kind === 'build' || j.kind === 'verify') &&
   Number.isFinite(j.expiresAt) && typeof j.nonce === 'string' && j.nonce !== '';
@@ -43,4 +44,20 @@ export async function readCallback(master: string, rawBody: string, signature: s
   if (!isJob(body?.job) || body.job.expiresAt <= now) return null;
   const ok = await hmacOk(await callbackKey(master, body.job), `callback.v1.${rawBody}`, signature);
   return ok ? { job: body.job, result: body.result } : null;
+}
+
+/** What a job signs for one film upload. The job ID, side, length and body hash are all covered. */
+export const filmText = (jobId: string, which: FilmWhich, bytes: number, sha256: string) =>
+  `film.v1.${jobId}.${which}.${bytes}.${sha256}`;
+export const signFilm = (jobKey: string, jobId: string, which: FilmWhich, bytes: number, sha256: string) =>
+  signCallback(jobKey, filmText(jobId, which, bytes, sha256));
+
+/** Checks a film upload the same way a result callback is checked: same key, expiry and verify job only. */
+export async function readFilmCallback(master: string, rawJob: string, which: FilmWhich, bytes: number, sha256: string, signature: string, now: number): Promise<Job | null> {
+  if (!isFilmWhich(which) || !Number.isSafeInteger(bytes) || bytes < 0 || !/^[0-9a-f]{64}$/.test(sha256)) return null;
+  let job: any;
+  try { job = JSON.parse(rawJob); } catch { return null; }
+  if (!isJob(job) || job.kind !== 'verify' || job.expiresAt <= now) return null;
+  const ok = await hmacOk(await callbackKey(master, job), `callback.v1.${filmText(job.nonce, which, bytes, sha256)}`, signature);
+  return ok ? job : null;
 }

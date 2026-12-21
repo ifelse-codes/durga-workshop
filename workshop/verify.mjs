@@ -6,7 +6,8 @@ import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmS
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize, sep } from 'node:path';
-import { signCallback } from '../worker/src/jobs.ts';
+import { MAX_FILM_BYTES } from '../worker/src/films.ts';
+import { signCallback, signFilm } from '../worker/src/jobs.ts';
 
 const HASH = /^[0-9a-f]{40}$/;
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
@@ -51,9 +52,9 @@ function praman(home, scenario, out, timeoutMs) {
 const WORDS = { passed: 'passed', failed: 'failed', insufficient_evidence: 'not_proven' };
 const EXITS = { 0: 'passed', 1: 'failed', 2: 'not_proven' };
 
-export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000 }) {
+export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000, film: makeFilm, uploadFilm: sendFilm }) {
   const started = Date.now(), work = mkdtempSync(join(tmpdir(), 'durga-verify-')), open = [];
-  const base = { commit: spec.commit, beforeCommit: spec.beforeCommit, pramanVersion: PRAMAN_PIN };
+  const base = { commit: spec.commit, beforeCommit: spec.beforeCommit, pramanVersion: PRAMAN_PIN, beforeVideoUrl: null, afterVideoUrl: null };
   try {
     if (![spec.commit, spec.beforeCommit].every((h) => HASH.test(h))) throw new NotProven('The commits are not valid.');
     if (git(repo, 'rev-parse', 'HEAD').trim() !== spec.commit) throw new NotProven('This clone is not at the commit being proved.');
@@ -84,7 +85,24 @@ export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000 }) {
         verdict: all.includes('failed') ? 'failed' : all.length && all.every((v) => v === 'passed') ? 'passed' : 'not_proven',
         evidence: String(seen.find((s) => s && s.verdict !== 'passed')?.evidence ?? seen[0]?.evidence ?? '').slice(0, 300) };
     });
-    return { ...base, verdict, reason: String(proof.reason ?? '').slice(0, 500), checks: results,
+
+    // A film is never evidence. If it cannot be made or sent, the proof is unchanged and that film is missing.
+    let beforeVideoUrl = null, afterVideoUrl = null;
+    try {
+      const out = { before: join(work, 'before.mp4'), after: join(work, 'after.mp4') };
+      const filmed = await (makeFilm ?? (async () => (await import('./film.mjs')).film({ repo, spec, scenario, pramanHome, out })))({ repo, spec, scenario, pramanHome, out });
+      const send = async (which, path) => {
+        if (typeof path !== 'string' || !existsSync(path) || statSync(path).size > MAX_FILM_BYTES) return null;
+        if (!sendFilm) return null;
+        try { return await sendFilm({ which, path, type: 'video/mp4' }); }
+        catch (e) { console.error('The film could not be sent:', e?.code ?? e?.name ?? 'unknown'); return null; }
+      };
+      [beforeVideoUrl, afterVideoUrl] = await Promise.all([send('before', filmed?.before), send('after', filmed?.after)]);
+    } catch (e) {
+      console.error('The film could not be made:', e?.code ?? e?.name ?? 'unknown');
+    }
+    const url = (v) => typeof v === 'string' && v !== '' ? v : null;
+    return { ...base, beforeVideoUrl: url(beforeVideoUrl), afterVideoUrl: url(afterVideoUrl), verdict, reason: String(proof.reason ?? '').slice(0, 500), checks: results,
       failedBefore: proof.before?.checks?.find((c) => c.id === regressionCheck)?.verdict === 'failed', seconds: Math.round((Date.now() - started) / 1000) };
   } catch (e) {
     // Logs are public, and an error message can quote a file. Only its kind is printed.
@@ -94,6 +112,20 @@ export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000 }) {
     await Promise.all(open.map((s) => s.close()));
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+export async function uploadFilm({ url, key, job, which, path, type = 'video/mp4' }) {
+  if (which !== 'before' && which !== 'after') throw new Error('The film side is not valid.');
+  const bytes = readFileSync(path);
+  if (bytes.length > MAX_FILM_BYTES) throw new Error('The film is too large.');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const signature = await signFilm(key, job.nonce, which, bytes.length, sha256);
+  const r = await fetch(`${url}/jobs/film?which=${which}`, { method: 'POST', body: bytes,
+    headers: { 'content-type': type, 'content-length': String(bytes.length), 'x-durga-job': JSON.stringify(job), 'x-durga-signature': signature } });
+  if (!r.ok) { await r.body?.cancel().catch(() => {}); throw new Error(`The film could not be uploaded (${r.status}).`); }
+  let answer;
+  try { answer = await r.json(); } catch { throw new Error('The film upload answer could not be read.'); }
+  return typeof answer?.url === 'string' && answer.url !== '' ? answer.url : null;
 }
 
 export async function report({ url, key, job, result }) {
@@ -133,9 +165,8 @@ if (import.meta.main) {
   const need = (n) => { const v = process.env[n]; delete process.env[n]; if (!v) throw new Error(`${n} is missing.`); return v; };
   const url = need('DURGA_URL'), pramanHome = need('PRAMAN_HOME');
   const { job, key, spec } = await collect({ url, jobId: need('DURGA_JOB'), idTokenUrl: need('ACTIONS_ID_TOKEN_REQUEST_URL'), idTokenKey: need('ACTIONS_ID_TOKEN_REQUEST_TOKEN') });
-  console.log(`::add-mask::${key}`);
   const repo = clone(spec.repoUrl, spec.commit, join(mkdtempSync(join(tmpdir(), 'durga-clone-')), 'repo'));
-  const result = await verify({ repo, spec, pramanHome });
+  const result = await verify({ repo, spec, pramanHome, uploadFilm: (o) => uploadFilm({ url, key, job, ...o }) });
   // This log is public: the verdict only, never page text or customer words.
   console.log(`Verdict: ${result.verdict}`);
   console.log(`Delivered: ${await report({ url, key, job, result })}`);

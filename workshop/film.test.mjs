@@ -23,6 +23,15 @@ test('one playable video shows before, then after', async () => {
   const p = probe(out); assert.deepEqual([p.streams.length, p.streams[0].codec_name, p.streams[0].width, p.streams[0].height], [1, 'h264', 1280, 720]);
   assert.ok(Number(p.format.duration) > 6, p.format.duration);
 });
+test('it can save the before and after films separately', async () => {
+  const before = join(dir, 'before.mp4'), after = join(dir, 'after.mp4');
+  const got = await film({ repo, spec, scenario, pramanHome, out: { before, after } });
+  assert.equal(got.oldStoppedAt, null); assert.equal(got.before, before); assert.equal(got.after, after);
+  for (const f of [before, after]) {
+    const p = probe(f); assert.deepEqual([p.streams.length, p.streams[0].codec_name, p.streams[0].width, p.streams[0].height], [1, 'h264', 1280, 720]);
+    assert.ok(Number(p.format.duration) > 1, p.format.duration);
+  }
+});
 test('it says where the old version got stuck, and never hides a stuck new version', async () => {
   const steps = [...scenario.steps, { action: 'click', selector: '#b' }], out = join(dir, 'b.mp4');
   assert.equal((await film({ repo, spec, scenario: { ...scenario, steps }, pramanHome, out })).oldStoppedAt, 1);

@@ -3,12 +3,12 @@ import test, { after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { callbackKey, readCallback } from '../worker/src/jobs.ts';
-import { clone, collect, report, verify } from './verify.mjs';
+import { callbackKey, readCallback, readFilmCallback } from '../worker/src/jobs.ts';
+import { clone, collect, report, uploadFilm, verify } from './verify.mjs';
 
 const pramanHome = process.env.PRAMAN_HOME;
 assert.ok(pramanHome, 'Set PRAMAN_HOME. This test never skips itself.');
@@ -53,10 +53,30 @@ describe('verify', { concurrency: 2 }, () => {
     const r = repo('accepted');
     for (const o of [{ commit: r.spec.beforeCommit }, { scenarioPath: '../x' }, { scenarioPath: 'shop/index.html' }, { commit: 'main' }, { beforeCommit: '--help' }]) assert.equal((await run(r, { ...r.spec, ...o })).verdict, 'not_proven');
   });
+  test('films go into the result, and a film or upload failure never changes the proof', async () => {
+    const r = repo('accepted'), uploads = [];
+    const fakeFilm = async ({ out }) => { writeFileSync(out.before, 'before film'); writeFileSync(out.after, 'after film'); return { ...out, oldStoppedAt: null }; };
+    const sent = await verify({ repo: r.dir, spec: r.spec, pramanHome, film: fakeFilm,
+      uploadFilm: async (o) => { uploads.push([o.which, readFileSync(o.path, 'utf8')]); return `https://loom.example/${o.which}?token=PRIVATE-TOKEN`; } });
+    assert.equal(sent.verdict, 'passed'); assert.equal(sent.failedBefore, true); assert.deepEqual(uploads, [['before', 'before film'], ['after', 'after film']]);
+    assert.equal(sent.beforeVideoUrl, 'https://loom.example/before?token=PRIVATE-TOKEN'); assert.equal(sent.afterVideoUrl, 'https://loom.example/after?token=PRIVATE-TOKEN');
+
+    const secret = `https://user:${'k'.repeat(32)}@example.test/private`;
+    const logs = [], log = console.log, err = console.error, warn = console.warn;
+    console.log = console.error = console.warn = (...a) => logs.push(a.join(' '));
+    try {
+      const failedFilm = await verify({ repo: r.dir, spec: r.spec, pramanHome, film: async () => { throw new Error(secret); }, uploadFilm: async () => { throw new Error(secret); } });
+      assert.equal(failedFilm.verdict, 'passed'); assert.equal(failedFilm.beforeVideoUrl, null); assert.equal(failedFilm.afterVideoUrl, null);
+      const failedSend = await verify({ repo: r.dir, spec: r.spec, pramanHome, film: fakeFilm, uploadFilm: async () => { throw new Error(secret); } });
+      assert.equal(failedSend.verdict, 'passed'); assert.equal(failedSend.beforeVideoUrl, null); assert.equal(failedSend.afterVideoUrl, null);
+      assert.ok(!logs.join('\n').includes(secret), 'no key or private URL is printed');
+      assert.ok(!logs.join('\n').includes('PRIVATE-TOKEN'), 'no token URL is printed');
+    } finally { console.log = log; console.error = err; console.warn = warn; }
+  });
 });
 
 describe('report', () => {
-  const master = 'm'.repeat(40), job = { installationId: 'i', runId: 'r', attempt: 1, kind: 'verify', expiresAt: Date.now() + 60_000, nonce: 'n' };
+  const master = 'm'.repeat(40), job = { installationId: 'i', runId: 'r', attempt: 1, kind: 'verify', expiresAt: Date.now() + 3_600_000, nonce: 'n' };
   const door = async (reply) => { const got = []; const s = createServer(async (q, r) => { let raw = ''; for await (const c of q) raw += c; got.push([raw, q.headers['x-durga-signature']]); const [status, body] = reply(got.length); r.writeHead(status); r.end(body); });
     await new Promise((ok) => s.listen(0, '127.0.0.1', ok)); return { got, url: `http://127.0.0.1:${s.address().port}`, close: () => new Promise((ok) => { s.close(ok); s.closeAllConnections(); }) }; };
   test('the Worker accepts the signature, and a server error is retried', async () => {
@@ -69,6 +89,34 @@ describe('report', () => {
   test('a refusal is loud and is not retried', async () => {
     const d = await door(() => [401, '']);
     try { await assert.rejects(report({ url: d.url, key: 'k'.repeat(40), job, result: 1 }), /401/); assert.equal(d.got.length, 1); } finally { await d.close(); }
+  });
+  test('a film is sent raw with a signature over job, side, length and hash, and secrets are never printed', async () => {
+    const master = 'm'.repeat(40), k = { installationId: 'i', runId: 'r', attempt: 2, kind: 'verify', expiresAt: Date.now() + 60_000, nonce: 'job/nonce' };
+    const key = await callbackKey(master, k), bytes = Buffer.from('film bytes'), dir = mkdtempSync(join(tmpdir(), 'durga-upload-')); made.push(dir);
+    const file = join(dir, 'film.mp4'); writeFileSync(file, bytes);
+    const seen = [], s = createServer(async (q, r) => {
+      const chunks = []; for await (const c of q) chunks.push(c);
+      const body = Buffer.concat(chunks), which = new URL(q.url, 'http://x').searchParams.get('which');
+      const ok = await readFilmCallback(master, q.headers['x-durga-job'] ?? '', which, body.length, createHash('sha256').update(body).digest('hex'), q.headers['x-durga-signature'] ?? '', Date.now());
+      seen.push({ which, type: q.headers['content-type'], body, ok: !!ok });
+      r.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' });
+      r.end(JSON.stringify({ url: ok ? 'https://loom.example/play?token=SECRET-TOKEN' : null }));
+    });
+    await new Promise((ok) => s.listen(0, '127.0.0.1', ok)); const url = `http://127.0.0.1:${s.address().port}`;
+    const logs = [], log = console.log, err = console.error, warn = console.warn;
+    console.log = console.error = console.warn = (...a) => logs.push(a.join(' '));
+    try {
+      assert.equal(await uploadFilm({ url, key, job: k, which: 'before', path: file, type: 'video/mp4' }), 'https://loom.example/play?token=SECRET-TOKEN');
+      assert.deepEqual(seen.map((x) => [x.which, x.type, x.ok, x.body.toString()]), [['before', 'video/mp4', true, 'film bytes']]);
+      const bad = createServer((q, r) => { q.resume(); r.writeHead(500); r.end(`failed for ${key} ${url}/jobs/film?token=SECRET-TOKEN`); });
+      await new Promise((ok) => bad.listen(0, '127.0.0.1', ok));
+      try {
+        await assert.rejects(uploadFilm({ url: `http://127.0.0.1:${bad.address().port}`, key, job: k, which: 'after', path: file }), (e) => {
+          assert.match(String(e), /500/); assert.ok(!String(e).includes(key)); assert.ok(!String(e).includes('SECRET-TOKEN')); return true;
+        });
+      } finally { await new Promise((ok) => bad.close(ok)); }
+      assert.ok(!logs.join('\n').includes(key)); assert.ok(!logs.join('\n').includes('SECRET-TOKEN'));
+    } finally { console.log = log; console.error = err; console.warn = warn; await new Promise((ok) => { s.close(ok); s.closeAllConnections(); }); }
   });
 });
 
