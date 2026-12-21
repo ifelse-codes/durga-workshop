@@ -17,5 +17,5 @@ jobs:
       - name: Get Praman at the pinned commit
         run: bash workshop/get-praman.sh "$RUNNER_TEMP/praman"
       - name: Verify job, good and bad cases
-        run: node --test workshop/verify.test.mjs
+        run: node --test workshop/verify.test.mjs workshop/film.test.mjs
         env: { PRAMAN_HOME: "${{ runner.temp }}/praman" }

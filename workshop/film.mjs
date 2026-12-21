@@ -56,9 +56,12 @@ function encodeBoth(first, second, out) {
 export async function film({ repo, spec, scenario, pramanHome, out }) {
   const { chromium } = createRequire(join(pramanHome, 'package.json'))('playwright');
   const work = mkdtempSync(join(tmpdir(), 'durga-film-')), open = [];
-  let browser;
+  let browser; const t0 = Date.now();
+  // Stage names and seconds only: this log is public.
+  const stage = (name) => console.log(`Film: ${name} at ${Math.round((Date.now() - t0) / 1000)} s.`);
   try {
     browser = await chromium.launch({ headless: true });
+    stage('browser started');
     let oldStoppedAt = null; const clips = {};
     for (const [title, commit, which] of [['Before', spec.beforeCommit, 'before'], ['After', spec.commit, 'after']]) {
       const site = await serve(unpack(repo, commit, join(work, title))); open.push(site);
@@ -66,6 +69,7 @@ export async function film({ repo, spec, scenario, pramanHome, out }) {
       context.setDefaultTimeout(5000);
       await context.route((u) => u.origin !== site.url, (r) => r.abort());
       const page = await context.newPage();
+      stage(`${which}: page open`);
       const deadline = Date.now() + MAX_MS - 500;
       const wait = async (ms) => {
         const left = deadline - Date.now();
@@ -77,6 +81,7 @@ export async function film({ repo, spec, scenario, pramanHome, out }) {
       await page.evaluate(([t, l]) => { document.querySelector('h1').textContent = t; document.querySelector('p').textContent = l; }, [title, `Version ${commit.slice(0, 7)}`]);
       await wait(1200);
       for (const [i, step] of scenario.steps.entries()) {
+        stage(`${which}: step ${i + 1} (${step.action})`);
         try { await act(page, site.url, step); } catch (e) {
           if (title === 'After') throw e;
           oldStoppedAt = i; break;
@@ -91,8 +96,10 @@ export async function film({ repo, spec, scenario, pramanHome, out }) {
       }
       await wait(1800);
       const video = page.video();
+      stage(`${which}: closing`);
       await context.close();
       clips[which] = await video.path();
+      stage(`${which}: recorded`);
     }
     if (typeof out === 'string') {
       encodeBoth(clips.before, clips.after, out);
