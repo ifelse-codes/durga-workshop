@@ -56,7 +56,7 @@ export function praman(home, scenario, out, timeoutMs) {
 const WORDS = { passed: 'passed', failed: 'failed', insufficient_evidence: 'not_proven' };
 const EXITS = { 0: 'passed', 1: 'failed', 2: 'not_proven' };
 
-export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000, film: makeFilm, uploadFilm: sendFilm }) {
+export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000, filmMs = 150_000, film: makeFilm, uploadFilm: sendFilm }) {
   const started = Date.now(), work = mkdtempSync(join(tmpdir(), 'durga-verify-')), open = [];
   const base = { commit: spec.commit, beforeCommit: spec.beforeCommit, pramanVersion: PRAMAN_PIN, beforeVideoUrl: null, afterVideoUrl: null };
   try {
@@ -73,31 +73,61 @@ export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000, film
     // Everything that decides how strict the run is comes from here, never from the repository.
     const scenario = { mode: 'repair', baselineKind: 'historical', repeats: 2, beforeUrl: before.url, afterUrl: after.url,
       title, change, steps, checks, requirements, regressionCheck, target: { executable: 'git', args: ['rev-parse', 'HEAD'], cwd: repo } };
-    const file = join(work, 'scenario.json'), out = join(work, 'out');
-    writeFileSync(file, JSON.stringify(scenario));
-    console.log('Praman started.');
-    const t0 = Date.now(), { code, log } = await praman(pramanHome, file, out, timeoutMs);
-    console.log(`Praman finished with exit ${code} after ${Math.round((Date.now() - t0) / 1000)} s.`);
-    if (!existsSync(join(out, 'proof.json'))) throw new NotProven(`Praman stopped before a verdict (exit ${code}). ${log.split('\n').find((l) => /error/i.test(l))?.slice(0, 200) ?? ''}`.trim());
-    const proof = JSON.parse(readFileSync(join(out, 'proof.json'), 'utf8'));
-    const verdict = WORDS[proof.verdict];
-    if (!verdict || EXITS[code] !== verdict) throw new NotProven('Praman gave two different answers.');
+    // Praman's repair mode allows exactly one check to fail on the old version. When every requirement names its own
+    // regression check, each requirement is proved on its own, so two requirements that both reproduce the bug can each
+    // show their own old failure. Otherwise the whole scenario is one proof, as before. Nothing here is loosened:
+    // every proof must still reproduce its old failure, pass every other old check, and pass every new check.
+    // Praman's repair mode allows exactly one check to fail on the old version. When two or more requirements each name
+    // their own regression check (one that fails today), each of them is proved on its own, so both can show their old
+    // failure. Requirements without one join the proof of the main regression check. Nothing is loosened: every proof
+    // must reproduce its one old failure, pass every other old check, and pass every new check, and every check is in a proof.
+    const plain = (r) => ({ id: r.id, text: r.text, checks: r.checks }); // Praman's own shape
+    const named = requirements.filter((r) => typeof r.regressionCheck === 'string' && r.checks.includes(r.regressionCheck));
+    let groups = [{ requirements: requirements.map(plain), checks, regressionCheck }];
+    if (named.length > 1) {
+      const main = named.find((r) => r.regressionCheck === regressionCheck) ?? named[0];
+      groups = named.map((r) => {
+        const reqs = r === main ? [r, ...requirements.filter((x) => !named.includes(x))] : [r];
+        const ids = new Set(reqs.flatMap((x) => x.checks));
+        return { requirements: reqs.map(plain), checks: checks.filter((c) => ids.has(c.id)), regressionCheck: r.regressionCheck };
+      });
+      const covered = new Set(groups.flatMap((g) => g.checks.map((c) => c.id)));
+      if (checks.some((c) => !covered.has(c.id))) throw new NotProven('A check belongs to no requirement.');
+    }
+    const proofs = [];
+    for (const [i, g] of groups.entries()) {
+      const file = join(work, `scenario-${i}.json`), out = join(work, `out-${i}`);
+      writeFileSync(file, JSON.stringify({ ...scenario, ...g }));
+      console.log(`Praman started${groups.length > 1 ? ` (requirement ${i + 1} of ${groups.length})` : ''}.`);
+      const t0 = Date.now(), { code, log } = await praman(pramanHome, file, out, timeoutMs);
+      console.log(`Praman finished with exit ${code} after ${Math.round((Date.now() - t0) / 1000)} s.`);
+      if (!existsSync(join(out, 'proof.json'))) throw new NotProven(`Praman stopped before a verdict (exit ${code}). ${log.split('\n').find((l) => /error/i.test(l))?.slice(0, 200) ?? ''}`.trim());
+      const proof = JSON.parse(readFileSync(join(out, 'proof.json'), 'utf8'));
+      const v = WORDS[proof.verdict];
+      if (!v || EXITS[code] !== v) throw new NotProven('Praman gave two different answers.');
+      proofs.push({ g, proof, verdict: v });
+    }
+    const verdict = proofs.some((x) => x.verdict === 'failed') ? 'failed' : proofs.every((x) => x.verdict === 'passed') ? 'passed' : 'not_proven';
+    const why = proofs.filter((x) => x.verdict !== 'passed').map((x) => `${groups.length > 1 ? `${x.g.requirements[0].id}: ` : ''}${String(x.proof.reason ?? '')}`).join(' ');
 
-    const runs = [...(proof.after ?? [])];
     const results = checks.map((c) => {
-      const seen = runs.map((r) => r.checks?.find((x) => x.id === c.id));
-      const all = seen.map((s) => WORDS[s?.verdict] ?? 'not_proven');
+      const seen = proofs.filter((x) => x.g.checks.some((k) => k.id === c.id)).flatMap((x) => (x.proof.after ?? []).map((r) => r.checks?.find((k) => k.id === c.id)));
+      const all = seen.map((x) => WORDS[x?.verdict] ?? 'not_proven');
       return { id: c.id, requirementIds: requirements.filter((r) => r.checks.includes(c.id)).map((r) => r.id),
         verdict: all.includes('failed') ? 'failed' : all.length && all.every((v) => v === 'passed') ? 'passed' : 'not_proven',
-        evidence: String(seen.find((s) => s && s.verdict !== 'passed')?.evidence ?? seen[0]?.evidence ?? '').slice(0, 300) };
+        evidence: String(seen.find((x) => x && x.verdict !== 'passed')?.evidence ?? seen[0]?.evidence ?? '').slice(0, 300) };
     });
+    const failedBefore = proofs.every((x) => x.proof.before?.checks?.find((k) => k.id === x.g.regressionCheck)?.verdict === 'failed');
 
     // A film is never evidence. If it cannot be made or sent, the proof is unchanged and that film is missing.
     let beforeVideoUrl = null, afterVideoUrl = null;
     try {
       const out = { before: join(work, 'before.mp4'), after: join(work, 'after.mp4') };
       console.log('Filming the old and new versions.');
-      const filmed = await (makeFilm ?? (async () => (await import('./film.mjs')).film({ repo, spec, scenario, pramanHome, out })))({ repo, spec, scenario, pramanHome, out });
+      // A hard limit: a film must never hold back the proof (on GitHub, filming once hung until the job was cancelled).
+      let stop; const limit = new Promise((_, no) => { stop = setTimeout(() => no(Object.assign(new Error('Filming took too long.'), { code: 'FILM_TIMEOUT' })), filmMs); });
+      const filmed = await Promise.race([(makeFilm ?? (async () => (await import('./film.mjs')).film({ repo, spec, scenario, pramanHome, out })))({ repo, spec, scenario, pramanHome, out }), limit]).finally(() => clearTimeout(stop));
+      console.log('Filming finished.');
       const send = async (which, path) => {
         if (typeof path !== 'string' || !existsSync(path) || statSync(path).size > MAX_FILM_BYTES) return null;
         if (!sendFilm) return null;
@@ -109,8 +139,8 @@ export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000, film
       console.error('The film could not be made:', e?.code ?? e?.name ?? 'unknown');
     }
     const url = (v) => typeof v === 'string' && v !== '' ? v : null;
-    return { ...base, beforeVideoUrl: url(beforeVideoUrl), afterVideoUrl: url(afterVideoUrl), verdict, reason: String(proof.reason ?? '').slice(0, 500), checks: results,
-      failedBefore: proof.before?.checks?.find((c) => c.id === regressionCheck)?.verdict === 'failed', seconds: Math.round((Date.now() - started) / 1000) };
+    return { ...base, beforeVideoUrl: url(beforeVideoUrl), afterVideoUrl: url(afterVideoUrl), verdict, reason: why.slice(0, 500), checks: results,
+      failedBefore, seconds: Math.round((Date.now() - started) / 1000) };
   } catch (e) {
     // Logs are public, and an error message can quote a file. Only its kind is printed.
     if (!(e instanceof NotProven)) console.error('The check could not run:', e?.code ?? e?.name ?? 'unknown');
@@ -177,4 +207,6 @@ if (import.meta.main) {
   // This log is public: the verdict only, never page text or customer words.
   console.log(`Verdict: ${result.verdict}`);
   console.log(`Delivered: ${await report({ url, key, job, result })}`);
+  // A stuck browser or server from filming must not keep the job running after the result is delivered.
+  process.exit(0);
 }

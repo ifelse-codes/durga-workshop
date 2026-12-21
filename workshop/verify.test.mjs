@@ -147,3 +147,28 @@ test('a Praman that overruns is stopped with the browsers it started, even when 
   assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0} ms`);
   assert.notEqual(r.code, 0);
 });
+
+describe('two requirements that both show the old fault', { concurrency: 2 }, () => {
+  const two = (word) => `<!doctype html><title>t</title><p id="m">${word}</p><p id="n">${word}</p>`;
+  function repo2(test) {
+    const r = repo('accepted', test);
+    // Rewrite both commits so the old shop shows the fault in both places and the new one fixes both.
+    execFileSync('git', ['checkout', '-q', r.spec.beforeCommit], { cwd: r.dir });
+    r.put('shop/index.html', two('refused')); const beforeCommit = r.save('old, two places');
+    r.put('proof/r1/scenario.json', test); r.put('shop/index.html', two('accepted')); const commit = r.save('new, two places');
+    return { ...r, spec: { ...r.spec, beforeCommit, commit } };
+  }
+  const checks = [{ id: 'c1', kind: 'text', selector: '#m', equals: 'accepted' }, { id: 'c2', kind: 'text', selector: '#n', equals: 'accepted' }];
+  test('each requirement with its own failing check is proved on its own and passes', async () => {
+    const v = await run(repo2(scenario({ checks, requirements: [{ id: 'R1', text: 'm', checks: ['c1'], regressionCheck: 'c1' }, { id: 'R2', text: 'n', checks: ['c2'], regressionCheck: 'c2' }] })));
+    assert.equal(v.verdict, 'passed', v.reason); assert.equal(v.failedBefore, true); assert.deepEqual(v.checks.map((c) => c.verdict), ['passed', 'passed']);
+  });
+  test('without their own failing checks, a second old failure is still not proven', async () => {
+    const v = await run(repo2(scenario({ checks, requirements: [{ id: 'R1', text: 'm', checks: ['c1'] }, { id: 'R2', text: 'n', checks: ['c2'] }] })));
+    assert.equal(v.verdict, 'not_proven');
+  });
+  test('a requirement that names a failing check that passed on the old version is not proven', async () => {
+    const r = repo2(scenario({ checks: [...checks, { id: 'c3', kind: 'text', selector: 'title', equals: 't' }], requirements: [{ id: 'R1', text: 'm', checks: ['c1'], regressionCheck: 'c1' }, { id: 'R2', text: 'n', checks: ['c2'], regressionCheck: 'c2' }, { id: 'R3', text: 't', checks: ['c3'], regressionCheck: 'c3' }] }));
+    assert.equal((await run(r)).verdict, 'not_proven');
+  });
+});
