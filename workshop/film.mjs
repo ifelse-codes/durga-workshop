@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { serve, unpack } from './verify.mjs';
+import { serve, unpack } from './site.mjs';
 
 const SIZE = { width: 1280, height: 720 };
 const MAX_BYTES = 40 * 1024 * 1024;

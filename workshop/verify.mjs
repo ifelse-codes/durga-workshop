@@ -8,34 +8,15 @@ import { tmpdir } from 'node:os';
 import { extname, join, normalize, sep } from 'node:path';
 import { MAX_FILM_BYTES } from '../worker/src/films.ts';
 import { signCallback, signFilm } from '../worker/src/jobs.ts';
+import { serve, unpack } from './site.mjs';
 
 const HASH = /^[0-9a-f]{40}$/;
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
 export const PRAMAN_PIN = '81732f25006af7377011c0875567f3965fd055fe';
 class NotProven extends Error {}
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 20_000_000, stdio: ['ignore', 'pipe', 'pipe'] });
 
-/** Unpacks shop/ exactly as it is in one commit. The working copy is never used. */
-export function unpack(repo, commit, into) {
-  mkdirSync(into, { recursive: true });
-  const tar = execFileSync('git', ['archive', '--format=tar', commit, 'shop'], { cwd: repo, maxBuffer: 50_000_000 });
-  execFileSync('tar', ['-x', '-C', into], { input: tar });
-  return join(into, 'shop');
-}
-export function serve(root) {
-  const server = createServer((req, res) => {
-    const path = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname));
-    const file = join(root, path.endsWith(sep) ? join(path, 'index.html') : path);
-    if (req.method !== 'GET' || !file.startsWith(root + sep) || !existsSync(file) || !statSync(file).isFile()) {
-      // Browsers ask for an icon on their own. That must not look like a page fault.
-      res.writeHead(path === '/favicon.ico' ? 204 : 404); return res.end();
-    }
-    res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
-    createReadStream(file).pipe(res);
-  });
-  return new Promise((ok, no) => server.once('error', no).listen(0, '127.0.0.1', () => ok({ url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((d) => { server.close(d); server.closeAllConnections(); }) })));
-}
+export { serve, unpack };
 /** Praman gets a clean environment: no job key, no token. */
 export function praman(home, scenario, out, timeoutMs) {
   const env = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'PLAYWRIGHT_BROWSERS_PATH'].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));

@@ -39,3 +39,9 @@ test('it says where the old version got stuck, and never hides a stuck new versi
   await assert.rejects(film({ repo, spec, scenario: { ...scenario, steps: [...scenario.steps, { action: 'click', selector: '#none' }] }, pramanHome, out: bad }));
   assert.equal(existsSync(bad), false);
 });
+
+test('the film never imports the verify job, which waits at its top level while it runs', async () => {
+  const { readFileSync } = await import('node:fs');
+  const text = readFileSync(new URL('./film.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(text, /from ['"]\.\/verify\.mjs['"]|import\(['"]\.\/verify\.mjs['"]\)/);
+});
