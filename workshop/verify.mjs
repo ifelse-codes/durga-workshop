@@ -37,15 +37,19 @@ export function serve(root) {
   return new Promise((ok, no) => server.once('error', no).listen(0, '127.0.0.1', () => ok({ url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((d) => { server.close(d); server.closeAllConnections(); }) })));
 }
 /** Praman gets a clean environment: no job key, no token. */
-function praman(home, scenario, out, timeoutMs) {
+export function praman(home, scenario, out, timeoutMs) {
   const env = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'PLAYWRIGHT_BROWSERS_PATH'].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
   return new Promise((ok, no) => {
-    const child = spawn(process.execPath, [join(home, 'dist/cli.js'), 'scenario-verify', scenario, '-o', out, '--summary'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let log = ''; const add = (d) => { log = (log + d).slice(-20_000); };
+    // Its own process group, so a timeout also stops the browsers Praman started. They hold its output pipes,
+    // so we finish on 'exit', not 'close': waiting for the pipes is how the verify job once hung until GitHub cancelled it.
+    const child = spawn(process.execPath, [join(home, 'dist/cli.js'), 'scenario-verify', scenario, '-o', out, '--summary'], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    let log = '', done = false; const add = (d) => { log = (log + d).slice(-20_000); };
     child.stdout.on('data', add); child.stderr.on('data', add);
-    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
-    child.once('error', (e) => { clearTimeout(timer); no(e); });
-    child.once('close', (code) => { clearTimeout(timer); ok({ code, log }); });
+    const stopAll = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } };
+    const timer = setTimeout(() => { console.log('Praman ran out of time and was stopped.'); stopAll(); }, timeoutMs);
+    const finish = (code) => { if (done) return; done = true; clearTimeout(timer); stopAll(); child.stdout.destroy(); child.stderr.destroy(); ok({ code, log }); };
+    child.once('error', (e) => { if (done) return; done = true; clearTimeout(timer); no(e); });
+    child.once('exit', (code) => finish(code));
   });
 }
 
@@ -71,7 +75,9 @@ export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000, film
       title, change, steps, checks, requirements, regressionCheck, target: { executable: 'git', args: ['rev-parse', 'HEAD'], cwd: repo } };
     const file = join(work, 'scenario.json'), out = join(work, 'out');
     writeFileSync(file, JSON.stringify(scenario));
-    const { code, log } = await praman(pramanHome, file, out, timeoutMs);
+    console.log('Praman started.');
+    const t0 = Date.now(), { code, log } = await praman(pramanHome, file, out, timeoutMs);
+    console.log(`Praman finished with exit ${code} after ${Math.round((Date.now() - t0) / 1000)} s.`);
     if (!existsSync(join(out, 'proof.json'))) throw new NotProven(`Praman stopped before a verdict (exit ${code}). ${log.split('\n').find((l) => /error/i.test(l))?.slice(0, 200) ?? ''}`.trim());
     const proof = JSON.parse(readFileSync(join(out, 'proof.json'), 'utf8'));
     const verdict = WORDS[proof.verdict];
@@ -90,6 +96,7 @@ export async function verify({ repo, spec, pramanHome, timeoutMs = 240_000, film
     let beforeVideoUrl = null, afterVideoUrl = null;
     try {
       const out = { before: join(work, 'before.mp4'), after: join(work, 'after.mp4') };
+      console.log('Filming the old and new versions.');
       const filmed = await (makeFilm ?? (async () => (await import('./film.mjs')).film({ repo, spec, scenario, pramanHome, out })))({ repo, spec, scenario, pramanHome, out });
       const send = async (which, path) => {
         if (typeof path !== 'string' || !existsSync(path) || statSync(path).size > MAX_FILM_BYTES) return null;

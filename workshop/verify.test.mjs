@@ -132,3 +132,18 @@ test('a job collects its details with the sign-in token, meant for this Worker o
 test('only our own Bitbucket workspace can be cloned', () => {
   for (const u of ['https://evil.example/x', 'https://bitbucket.org/other/x', 'https://bitbucket.org/idurga/../x', '--upload-pack=x', 'https://bitbucket.org/idurga/x?y']) assert.throws(() => clone(u, 'a'.repeat(40), '/nonexistent/x'), /not allowed/);
 });
+
+test('a Praman that overruns is stopped with the browsers it started, even when they hold its output open', async () => {
+  const { praman } = await import('./verify.mjs');
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const home = mkdtempSync(join(tmpdir(), 'fake-praman-'));
+  mkdirSync(join(home, 'dist'));
+  // Like a browser: a grandchild that keeps stdout open and outlives its parent.
+  writeFileSync(join(home, 'dist/cli.js'), "require('node:child_process').spawn('sleep', ['600'], { stdio: 'inherit' }); setTimeout(() => {}, 600000);");
+  writeFileSync(join(home, 'package.json'), '{"type":"commonjs"}');
+  const t0 = Date.now(), r = await praman(home, 'x.json', join(home, 'out'), 1500);
+  assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0} ms`);
+  assert.notEqual(r.code, 0);
+});

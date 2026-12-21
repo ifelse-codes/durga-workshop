@@ -43,12 +43,12 @@ function checkFilm(path) {
 }
 
 function encodeOne(input, out) {
-  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', input, '-vf', 'fps=25,format=yuv420p', '-c:v', 'libx264', '-crf', '24', '-movflags', '+faststart', out]);
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', input, '-vf', 'fps=25,format=yuv420p', '-c:v', 'libx264', '-crf', '24', '-movflags', '+faststart', out], { timeout: 90_000 });
   checkFilm(out);
 }
 
 function encodeBoth(first, second, out) {
-  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', first, '-i', second, '-filter_complex', '[0:v]fps=25,format=yuv420p[a];[1:v]fps=25,format=yuv420p[b];[a][b]concat=n=2:v=1[v]', '-map', '[v]', '-c:v', 'libx264', '-crf', '24', '-movflags', '+faststart', out]);
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', first, '-i', second, '-filter_complex', '[0:v]fps=25,format=yuv420p[a];[1:v]fps=25,format=yuv420p[b];[a][b]concat=n=2:v=1[v]', '-map', '[v]', '-c:v', 'libx264', '-crf', '24', '-movflags', '+faststart', out], { timeout: 90_000 });
   checkFilm(out);
 }
 
