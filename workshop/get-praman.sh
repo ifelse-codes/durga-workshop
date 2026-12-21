@@ -10,3 +10,6 @@ npm ci --no-audit --no-fund
 npm run build
 # Praman records the exact browser it uses and needs the full one, not only the headless shell.
 npx playwright install --with-deps chromium
+# Films are encoded to MP4 with ffmpeg, which GitHub's Ubuntu image does not include. Only on Linux runners.
+if ! command -v ffmpeg >/dev/null && command -v apt-get >/dev/null; then sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null; fi
+ffmpeg -version >/dev/null 2>&1 && echo "ffmpeg ready" || echo "ffmpeg missing: films will be skipped"
